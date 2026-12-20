@@ -1,0 +1,23 @@
+{
+  "name": "@ai-factory/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun --watch src/index.ts",
+    "start": "bun src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "db:push": "drizzle-kit push"
+  },
+  "dependencies": {
+    "@ai-factory/shared": "workspace:*",
+    "drizzle-orm": "^0.41.0",
+    "hono": "^4.7.6",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.9",
+    "drizzle-kit": "^0.30.6",
+    "typescript": "^5.8.2"
+  }
+}

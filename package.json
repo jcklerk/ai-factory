@@ -1,0 +1,16 @@
+{
+  "name": "ai-factory",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev:api": "bun --filter @ai-factory/api dev",
+    "dev:web": "bun --filter @ai-factory/web dev",
+    "build": "bun --filter @ai-factory/web build",
+    "typecheck": "bun --filter @ai-factory/shared typecheck && bun --filter @ai-factory/api typecheck && bun --filter @ai-factory/web typecheck",
+    "docker:up": "docker compose up --build -d",
+    "docker:down": "docker compose down"
+  }
+}

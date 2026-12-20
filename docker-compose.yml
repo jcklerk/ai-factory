@@ -1,0 +1,66 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    ports:
+      - "${API_PORT:-3001}:3001"
+    environment:
+      PORT: "3001"
+      DATABASE_PATH: "/data/factory.db"
+      WORKSPACE_ROOT: "/workspace"
+      HOST_WORKSPACE_ROOT: "${HOST_WORKSPACE_ROOT:-./workspace}"
+      WORKTREES_ROOT: "/workspace/.worktrees"
+      HINDSIGHT_URL: "http://hindsight:8888"
+      HERMES_DOCKER_IMAGE: "ai-factory-hermes:latest"
+      LOCAL_AI_BASE_URL: "${LOCAL_AI_BASE_URL:-http://host.docker.internal:58164/v1}"
+      GITHUB_TOKEN: "${GITHUB_TOKEN:-}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - factory-db:/data
+      - ./workspace:/workspace
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      - hindsight
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/web.Dockerfile
+    ports:
+      - "${WEB_PORT:-5173}:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  hindsight:
+    image: ${HINDSIGHT_IMAGE:-ghcr.io/vectorize-io/hindsight:latest}
+    ports:
+      - "${HINDSIGHT_API_PORT:-8888}:8888"
+      - "${HINDSIGHT_UI_PORT:-9999}:9999"
+    environment:
+      HINDSIGHT_API_LLM_PROVIDER: "${HINDSIGHT_LLM_PROVIDER:-openai}"
+      HINDSIGHT_API_LLM_BASE_URL: "${HINDSIGHT_LLM_BASE_URL:-http://host.docker.internal:58164/v1}"
+      HINDSIGHT_API_LLM_API_KEY: "${HINDSIGHT_LLM_API_KEY:-not-needed}"
+      HINDSIGHT_API_LLM_MODEL: "${HINDSIGHT_LLM_MODEL:-}"
+      HINDSIGHT_API_LLM_MAX_CONCURRENT: "1"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - hindsight-data:/home/hindsight/.pg0
+    restart: unless-stopped
+
+  # Build-only profile for the ephemeral Hermes runner image used by the API
+  hermes-runner:
+    build:
+      context: .
+      dockerfile: docker/hermes-runner.Dockerfile
+    image: ai-factory-hermes:latest
+    profiles:
+      - runner
+
+volumes:
+  factory-db:
+  hindsight-data:

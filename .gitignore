@@ -1,0 +1,10 @@
+workspace/
+node_modules/
+.env
+.vscode/
+
+*.log
+
+legacy/
+
+dist/
