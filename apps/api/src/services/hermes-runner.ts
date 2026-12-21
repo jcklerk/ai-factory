@@ -1,3 +1,5 @@
+import { mkdir, writeFile, readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { existsSync } from "node:fs";
 import type { ProviderKind } from "@ai-factory/shared";
 
@@ -22,7 +24,10 @@ export interface AgentExecRequest {
   skills?: string[];
   /** True when the agent needs full Hermes repo/shell execution (builders, QA, integration) */
   useHermesContainer: boolean;
+  statusRoot?: string;
+  onContainer?: (name: string) => Promise<void>;
   onLog?: (chunk: string) => void;
+  onActivity?: (activity: Record<string, unknown>) => void;
 }
 
 export interface AgentExecResult {
@@ -126,7 +131,7 @@ async function runInEphemeralHermesContainer(req: AgentExecRequest): Promise<Age
 
   const dockerArgs = [
     "run",
-    "--rm",
+    "-d",
     "--init",
     "--entrypoint",
     "",
@@ -147,7 +152,28 @@ async function runInEphemeralHermesContainer(req: AgentExecRequest): Promise<Age
     dockerArgs.push("-w", "/workspace");
   }
 
+  if (req.statusRoot) {
+    const ownStatus = join(req.statusRoot, containerName);
+    await mkdir(ownStatus, { recursive: true });
+    await writeFile(join(ownStatus, "status.md"), `# Agent run\n\nModel: ${model}\n\nStarted: ${new Date().toISOString()}\n`);
+    dockerArgs.push(
+      "-v", `${mapToHostPath(req.statusRoot)}:/factory-status:ro`,
+      "-v", `${mapToHostPath(ownStatus)}:/factory-status/${containerName}:rw`,
+      "-e", `FACTORY_STATUS_DIR=/factory-status/${containerName}`,
+    );
+  }
   dockerArgs.push(HERMES_IMAGE);
+  if (req.statusRoot) {
+    dockerArgs.push("bash", "-c", [
+      'set -o pipefail',
+      '"$@" | tee "$FACTORY_STATUS_DIR/output.jsonl"',
+      'code=$?',
+      'printf "%s\n" "$code" > "$FACTORY_STATUS_DIR/exit.tmp"',
+      'mv "$FACTORY_STATUS_DIR/exit.tmp" "$FACTORY_STATUS_DIR/exit"',
+      'printf "\nExited with code %s\n" "$code" >> "$FACTORY_STATUS_DIR/status.md"',
+      'exit "$code"',
+    ].join("\n"), "factory-agent");
+  }
 
   // Hermes CLI one-shot execution inside the ephemeral container
   const hermesProvider =
@@ -163,9 +189,10 @@ async function runInEphemeralHermesContainer(req: AgentExecRequest): Promise<Age
     "hermes",
     "chat",
     "--oneshot",
-    "-Q",
+    "--format",
+    "stream-json",
     "-q",
-    fullPrompt,
+    req.statusRoot ? fullPrompt + "\n\nAgent status: read other runs under /factory-status. You may update only status.md under your FACTORY_STATUS_DIR with progress and handoff notes. Leave the other files there to the runner." : fullPrompt,
     "-m",
     model,
     "--provider",
@@ -191,31 +218,76 @@ async function runInEphemeralHermesContainer(req: AgentExecRequest): Promise<Age
 
   req.onLog?.(`Launching ephemeral Hermes container ${containerName} (${model})...\n`);
 
-  const proc = Bun.spawn(["docker", ...dockerArgs], {
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  await req.onContainer?.(containerName);
+  const launch = Bun.spawn(["docker", ...dockerArgs], { stdout: "ignore", stderr: "ignore" });
+  if (await launch.exited) throw new Error("Docker could not launch the Hermes container.");
+  return recoverHermes(containerName, req);
+}
 
-  const chunks: string[] = [];
-  const reader = proc.stdout.getReader();
+export async function removeHermes(name: string) {
+  await Bun.spawn(["docker", "rm", name], { stdout: "ignore", stderr: "ignore" }).exited;
+}
+
+export async function recoverHermes(
+  containerName: string,
+  req: Pick<AgentExecRequest, "onLog" | "onActivity" | "statusRoot">,
+): Promise<AgentExecResult> {
+  const ownStatus = req.statusRoot && join(req.statusRoot, containerName);
+  const savedExit = ownStatus ? await readFile(join(ownStatus, "exit"), "utf8").catch(() => null) : null;
+  const proc = savedExit === null
+    ? Bun.spawn(["docker", "logs", "--follow", containerName], { stdout: "pipe", stderr: "pipe" })
+    : null;
+  let finalOutput = "";
+  let pending = "";
+  let resultReceived = false;
+  let reportedError = "";
+  const reader = proc?.stdout.getReader();
   const decoder = new TextDecoder();
-  while (true) {
+  const stderrPromise = proc ? new Response(proc.stderr).text() : Promise.resolve("");
+  const consumeLine = (line: string) => {
+    if (!line.trim()) return;
+    let event: Record<string, unknown>;
+    try { event = JSON.parse(line) as Record<string, unknown>; }
+    catch { req.onLog?.(line + "\n"); return; }
+    if (event.type === "result") {
+      resultReceived = true;
+      finalOutput = typeof event.text === "string" ? event.text : "";
+      if (event.exit_code !== 0) reportedError = String(event.error || "Hermes reported a failed run");
+    } else if (event.type === "text" || event.type === "tool_use" || event.type === "tool_result") {
+      req.onActivity?.(event);
+    }
+  };
+  if (!reader && ownStatus) {
+    for (const line of (await readFile(join(ownStatus, "output.jsonl"), "utf8")).split("\n")) consumeLine(line);
+  }
+  while (reader) {
     const { done, value } = await reader.read();
     if (done) break;
-    const text = decoder.decode(value, { stream: true });
-    chunks.push(text);
-    req.onLog?.(text);
+    pending += decoder.decode(value, { stream: true });
+    const lines = pending.split("\n");
+    pending = lines.pop() ?? "";
+    for (const line of lines) consumeLine(line);
   }
+  pending += decoder.decode();
+  if (pending) consumeLine(pending);
 
-  const stderrText = await new Response(proc.stderr).text();
-  const exitCode = await proc.exited;
+  const stderrText = await stderrPromise;
+  const exitCode = proc ? await proc.exited : Number(savedExit);
 
   if (exitCode !== 0) {
     throw new Error(`Hermes container exited with code ${exitCode}: ${stderrText.slice(-800)}`);
   }
+  if (proc) {
+    const wait = Bun.spawn(["docker", "wait", containerName], { stdout: "pipe", stderr: "ignore" });
+    const result = (await new Response(wait.stdout).text()).trim();
+    if (await wait.exited || result !== "0") {
+      throw new Error(`Hermes did not exit successfully (Docker wait: ${result || "unavailable"}).`);
+    }
+  }
+  if (!resultReceived || reportedError) throw new Error(reportedError || "Hermes ended without a result event.");
 
   return {
-    output: chunks.join("").trim(),
+    output: finalOutput.trim(),
     containerId: containerName,
     mode: "hermes-docker",
   };
@@ -286,7 +358,7 @@ export async function executeAgent(req: AgentExecRequest): Promise<AgentExecResu
   if (req.useHermesContainer) {
     if (!(await isDockerAvailable())) {
       throw new Error(
-        "Docker socket is not available for Hermes container execution. Ensure /var/run/docker.sock is mounted.",
+        "Docker is unavailable to the API container. Check that the Docker CLI is installed, the Docker socket is mounted and accessible, and Docker is running.",
       );
     }
     return await runInEphemeralHermesContainer(req);

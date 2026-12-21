@@ -8,9 +8,14 @@ import { providersRoute } from "./routes/providers";
 import { tasksRoute } from "./routes/tasks";
 import { templatesRoute } from "./routes/templates";
 import { eventBus } from "./services/events";
+import { startGitHubLiveSyncPoller } from "./services/github";
 import { hindsight } from "./services/hindsight";
 
+import { recoverTaskPipelines } from "./services/orchestrator";
+
 await seedDefaults();
+await recoverTaskPipelines();
+startGitHubLiveSyncPoller();
 
 const app = new Hono();
 
@@ -54,6 +59,8 @@ app.get("/api/events", (c) => {
     await new Promise(() => {});
   });
 });
+
+app.get("/api/tasks/:id/activity", (c) => c.json(eventBus.forTask(c.req.param("id"))));
 
 app.route("/api/providers", providersRoute);
 app.route("/api/templates", templatesRoute);

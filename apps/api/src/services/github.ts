@@ -3,6 +3,7 @@ import { db } from "../db";
 import { projects, taskComments, tasks } from "../db/schema";
 import { eventBus } from "./events";
 import { pushBranchToGitHub } from "./git";
+import { applyHumanReviewDecision, runTaskPipeline } from "./orchestrator";
 
 const STATUS_TO_LABEL: Record<string, string> = {
   draft: "ai:ingest",
@@ -30,7 +31,9 @@ const LABEL_COLORS: Record<string, string> = {
   "ai:fullstack": "1D76DB",
   "ai:qa": "1D76DB",
   "ai:security": "D93F0B",
+  "ai:changes-requested": "E36209",
   "ai:human-review": "A371F7",
+  "ai:approve": "2EA44F",
   "ai:integration": "0052CC",
   "ai:done": "2EA44F",
   "ai:blocked": "B60205",
@@ -477,7 +480,7 @@ export async function syncProjectWithGitHub(projectId: string): Promise<{
     }
   }
 
-  // 3. Pull open GitHub issues that aren't tracked locally yet
+  // 3. Pull open GitHub issues, human comments, and label/command triggers
   const remoteIssues = await ghFetch<
     Array<{
       number: number;
@@ -489,47 +492,223 @@ export async function syncProjectWithGitHub(projectId: string): Promise<{
   >(`/repos/${project.githubRepo}/issues?state=open&per_page=50`, token);
 
   let pulled = 0;
-  const knownNumbers = new Set(localTasks.map((t) => t.githubIssueNumber).filter(Boolean));
+  let triggered = 0;
+  const byIssueNumber = new Map(
+    localTasks
+      .filter((t) => t.githubIssueNumber != null)
+      .map((t) => [t.githubIssueNumber!, t]),
+  );
   const specialtySet = new Set(["frontend", "backend", "ios", "android", "fullstack"]);
+  const activeRunStates = new Set([
+    "building",
+    "validating_spec",
+    "validating_code",
+    "qa_review",
+    "security_review",
+    "integrating",
+  ]);
+
   if (remoteIssues.ok && remoteIssues.data) {
     for (const issue of remoteIssues.data) {
-      if (issue.pull_request || knownNumbers.has(issue.number)) continue;
+      if (issue.pull_request) continue;
+      const labelNames = new Set(issue.labels.map((l) => l.name.toLowerCase()));
       const aiSpecLabel = issue.labels.find(
         (l) =>
-          (l.name.startsWith("ai:") && specialtySet.has(l.name.slice(3))) ||
+          (l.name.startsWith("ai:") && specialtySet.has(l.name.slice(3).toLowerCase())) ||
           l.name.startsWith("specialty:"),
       );
       const specialty = aiSpecLabel
-        ? aiSpecLabel.name.replace(/^(ai:|specialty:)/, "")
+        ? aiSpecLabel.name.replace(/^(ai:|specialty:)/i, "").toLowerCase()
         : "fullstack";
-      const now = new Date().toISOString();
-      await db.insert(tasks).values({
-        id: crypto.randomUUID(),
-        projectId,
-        title: issue.title,
-        description: issue.body ?? "",
-        acceptanceCriteria: "",
-        specialty,
-        priority: "medium",
-        status: "queued",
-        githubIssueNumber: issue.number,
-        createdAt: now,
-        updatedAt: now,
-      });
-      pulled++;
+
+      let localTask = byIssueNumber.get(issue.number);
+      if (!localTask) {
+        const now = new Date().toISOString();
+        const newTask = {
+          id: `task-${crypto.randomUUID().slice(0, 8)}`,
+          projectId,
+          parentTaskId: null,
+          title: issue.title,
+          description: issue.body ?? "",
+          acceptanceCriteria: "",
+          specialty,
+          priority: "medium" as const,
+          status: "queued" as const,
+          branchName: null,
+          worktreePath: null,
+          retryCount: 0,
+          githubIssueNumber: issue.number,
+          githubPrNumber: null,
+          githubPrUrl: null,
+          lastReviewSummary: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        await db.insert(tasks).values(newTask);
+        localTask = newTask;
+        pulled++;
+
+        // If the new issue already has ai:builder or a specialty label, kick off the pipeline
+        if (labelNames.has("ai:builder") || Boolean(aiSpecLabel)) {
+          triggered++;
+          void runTaskPipeline(newTask.id).catch(() => {});
+        }
+        continue;
+      }
+
+      // Sync human comments from GitHub Issue -> local task_comments & process /commands
+      const ghComments = await ghFetch<
+        Array<{ id: number; body: string; user?: { login?: string }; created_at: string }>
+      >(`/repos/${project.githubRepo}/issues/${issue.number}/comments?per_page=30`, token);
+
+      let latestHumanCommand: { cmd: string; arg: string } | null = null;
+      if (ghComments.ok && ghComments.data) {
+        const existingComments = await db
+          .select()
+          .from(taskComments)
+          .where(eq(taskComments.taskId, localTask.id));
+        const knownGhIds = new Set(
+          existingComments.map((c) => c.githubCommentId).filter((id): id is number => id != null),
+        );
+
+        for (const c of ghComments.data) {
+          if (knownGhIds.has(c.id)) continue;
+          const body = (c.body ?? "").trim();
+          // Skip comments posted by AI Factory itself
+          if (body.startsWith("> **Agent:**")) continue;
+
+          await db.insert(taskComments).values({
+            id: crypto.randomUUID(),
+            taskId: localTask.id,
+            authorType: "human",
+            authorName: c.user?.login ? `@${c.user.login} (GitHub)` : "GitHub User",
+            stageRole: null,
+            body,
+            githubCommentId: c.id,
+            createdAt: c.created_at || new Date().toISOString(),
+          });
+          commentsSynced++;
+
+          const cmdMatch = body.match(/^\/(run|build|approve|changes|ingest|block)\b(.*)$/im);
+          if (cmdMatch) {
+            latestHumanCommand = {
+              cmd: cmdMatch[1].toLowerCase(),
+              arg: (cmdMatch[2] ?? "").trim(),
+            };
+          }
+        }
+      }
+
+      if (activeRunStates.has(localTask.status)) continue;
+
+      // Apply slash commands from GitHub comments first
+      if (latestHumanCommand) {
+        const { cmd, arg } = latestHumanCommand;
+        if (cmd === "approve") {
+          triggered++;
+          void applyHumanReviewDecision(
+            localTask.id,
+            "approve",
+            arg || "Approved via GitHub comment (/approve)",
+          ).catch(() => {});
+          continue;
+        }
+        if (cmd === "changes") {
+          triggered++;
+          void applyHumanReviewDecision(
+            localTask.id,
+            "request_changes",
+            arg || "Changes requested via GitHub comment (/changes)",
+          ).catch(() => {});
+          continue;
+        }
+        if (cmd === "run" || cmd === "build") {
+          triggered++;
+          await db
+            .update(tasks)
+            .set({ status: "queued", updatedAt: new Date().toISOString() })
+            .where(eq(tasks.id, localTask.id));
+          void runTaskPipeline(localTask.id).catch(() => {});
+          continue;
+        }
+        if (cmd === "ingest") {
+          await applyHumanReviewDecision(localTask.id, "send_to_ingest", arg || "Returned via /ingest");
+          continue;
+        }
+        if (cmd === "block") {
+          await applyHumanReviewDecision(localTask.id, "block", arg || "Blocked via /block");
+          continue;
+        }
+      }
+
+      // Apply GitHub label-driven state transitions (e.g. moving labels on GitHub board)
+      if (localTask.status === "human_review") {
+        if (labelNames.has("ai:approve") || labelNames.has("ai:integration")) {
+          triggered++;
+          void applyHumanReviewDecision(
+            localTask.id,
+            "approve",
+            "Approved via GitHub label (ai:approve)",
+          ).catch(() => {});
+        } else if (labelNames.has("ai:changes-requested")) {
+          triggered++;
+          void applyHumanReviewDecision(
+            localTask.id,
+            "request_changes",
+            "Changes requested via GitHub label (ai:changes-requested)",
+          ).catch(() => {});
+        } else if (labelNames.has("ai:blocked")) {
+          await applyHumanReviewDecision(localTask.id, "block", "Blocked via GitHub label (ai:blocked)");
+        }
+      } else if (
+        (localTask.status === "queued" || localTask.status === "draft") &&
+        labelNames.has("ai:builder")
+      ) {
+        triggered++;
+        void runTaskPipeline(localTask.id).catch(() => {});
+      }
     }
   }
 
   eventBus.emit({
     type: "sync:github",
     projectId,
-    payload: { pushed, pulled, commentsSynced },
+    payload: { pushed, pulled, commentsSynced, triggered },
   });
 
   return {
     pushed,
     pulled,
     commentsSynced,
-    message: `Synced with ${project.githubRepo}: pushed ${pushed}, pulled ${pulled}, comments ${commentsSynced}`,
+    message: `Synced with ${project.githubRepo}: pushed ${pushed}, pulled ${pulled}, comments ${commentsSynced}${triggered ? `, triggered ${triggered}` : ""}`,
   };
+}
+
+let pollingInFlight = false;
+
+/**
+ * Background live poller for all projects with GitHub Sync enabled.
+ * Keeps local board, GitHub issues, labels, PRs, and slash commands in sync.
+ */
+export function startGitHubLiveSyncPoller(intervalMs = Number(process.env.GITHUB_POLL_INTERVAL_MS ?? 20_000)) {
+  if (intervalMs <= 0) return;
+  setInterval(async () => {
+    if (pollingInFlight) return;
+    pollingInFlight = true;
+    try {
+      const enabledProjects = await db
+        .select()
+        .from(projects)
+        .where(eq(projects.githubSyncEnabled, true));
+      for (const project of enabledProjects) {
+        try {
+          await syncProjectWithGitHub(project.id);
+        } catch (err) {
+          console.warn(`[github-poller] sync failed for ${project.name}:`, err);
+        }
+      }
+    } finally {
+      pollingInFlight = false;
+    }
+  }, intervalMs);
 }

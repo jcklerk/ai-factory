@@ -8,7 +8,8 @@ import {
 import { db } from "../db";
 import { projects, taskComments, taskRuns, tasks } from "../db/schema";
 import { getWorktreeChangedFiles, getWorktreeDiff } from "../services/git";
-import { applyHumanReviewDecision, runTaskPipeline } from "../services/orchestrator";
+import { applyHumanReviewDecision, isPipelineActive, runTaskPipeline } from "../services/orchestrator";
+import { eventBus } from "../services/events";
 
 export const tasksRoute = new Hono();
 
@@ -91,6 +92,9 @@ tasksRoute.patch("/:id", async (c) => {
 
   const [updated] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
   if (!updated) return c.json({ error: "Task not found" }, 404);
+  if ((parsed.data.description !== undefined || parsed.data.acceptanceCriteria !== undefined) && isPipelineActive(id)) {
+    eventBus.emit({ type: "task:updated", projectId: updated.projectId, taskId: id, payload: { message: "Updated requirements will be provided to the agent in a follow-up pass after its current pass finishes." } });
+  }
   return c.json(updated);
 });
 
@@ -98,6 +102,7 @@ tasksRoute.post("/:id/run", async (c) => {
   const id = c.req.param("id");
   const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
   if (!task) return c.json({ error: "Task not found" }, 404);
+  if (isPipelineActive(id)) return c.json({ error: "A pipeline is already running for this task." }, 409);
 
   // Fire asynchronously and stream progress over SSE
   void runTaskPipeline(id).catch((err) => {
@@ -105,6 +110,50 @@ tasksRoute.post("/:id/run", async (c) => {
   });
 
   return c.json({ ok: true, message: "Pipeline started" }, 202);
+});
+
+const operatorStages = {
+  ingest: "draft",
+  builder: "queued",
+  validation: "validating_code",
+  qa: "qa_review",
+  security: "security_review",
+  human_review: "human_review",
+} as const;
+
+tasksRoute.post("/:id/stage", async (c) => {
+  const id = c.req.param("id");
+  const body = await c.req.json().catch(() => null);
+  const stage = body?.stage as keyof typeof operatorStages;
+  const start = body?.action === "restart";
+  if (!Object.hasOwn(operatorStages, stage) || (!start && body?.action !== "move")) {
+    return c.json({ error: "Unsupported stage action." }, 400);
+  }
+  if (start && (stage === "ingest" || stage === "human_review")) {
+    return c.json({ error: "This stage requires human input." }, 400);
+  }
+  const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+  if (!task) return c.json({ error: "Task not found" }, 404);
+  if (task.status === "done" || isPipelineActive(id)) {
+    return c.json({ error: "Stage actions require an idle, unmerged task." }, 409);
+  }
+  void runTaskPipeline(id, undefined, { status: operatorStages[stage], start }).catch(console.error);
+  return c.json({ ok: true }, 202);
+});
+
+tasksRoute.post("/:id/retry", async (c) => {
+  const id = c.req.param("id");
+  if (isPipelineActive(id)) return c.json({ error: "A pipeline is already running for this task." }, 409);
+  const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+  if (!task) return c.json({ error: "Task not found" }, 404);
+  const [run] = await db.select().from(taskRuns).where(eq(taskRuns.taskId, id)).orderBy(desc(taskRuns.startedAt)).limit(1);
+  if (!run || run.status !== "failed" || task.status === "done") return c.json({ error: "Only the latest failed agent run can be retried." }, 409);
+  const statuses: Record<string, string> = { builder: "queued", validation: "validating_code", qa: "qa_review", security: "security_review", integration: "integrating" };
+  const status = statuses[run.stageRole];
+  if (!status) return c.json({ error: "This agent stage cannot be retried here." }, 409);
+  await db.update(tasks).set({ status, lastReviewSummary: `Retrying failed ${run.stageRole} agent.`, updatedAt: new Date().toISOString() }).where(eq(tasks.id, id));
+  void runTaskPipeline(id).catch((err) => console.error(`[pipeline] task ${id} failed:`, err));
+  return c.json({ ok: true }, 202);
 });
 
 tasksRoute.post("/:id/human-review", async (c) => {

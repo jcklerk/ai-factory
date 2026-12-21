@@ -12,7 +12,9 @@ import {
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge";
-import type { TaskDetailItem } from "@/lib/api";
+import { TaskActivity } from "@/components/TaskActivity";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { api, type TaskDetailItem } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 const PIPELINE_STEPS = [
@@ -38,6 +40,17 @@ function parseDiffByFile(rawDiff: string): Array<{ file: string; lines: string[]
 }
 
 export function ReviewWorkspace({ task }: { task: TaskDetailItem }) {
+  const queryClient = useQueryClient();
+  const [actionStage, setActionStage] = useState<string | null>(null);
+  const stageAction = useMutation({
+    mutationFn: ({ stage, action }: { stage: string; action: "move" | "restart" }) =>
+      api.changeTaskStage(task.id, stage, action),
+    onSuccess: () => {
+      setActionStage(null);
+      void queryClient.invalidateQueries({ queryKey: ["task", task.id] });
+      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+    },
+  });
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
 
   const fileDiffs = useMemo(() => parseDiffByFile(task.latestDiff || ""), [task.latestDiff]);
@@ -121,9 +134,20 @@ export function ReviewWorkspace({ task }: { task: TaskDetailItem }) {
         <div className="flex flex-wrap items-center gap-1.5">
           {PIPELINE_STEPS.map((step, i) => {
             const state = getStepState(step.id);
+            const actionable = task.status !== "done" && step.id !== "done" && step.id !== "integration";
             return (
               <div key={step.id} className="flex items-center gap-1.5">
-                <div
+                <button
+                  type="button"
+                  disabled={!actionable}
+                  aria-expanded={actionable ? actionStage === step.id : undefined}
+                  onClick={() => { stageAction.reset(); setActionStage(actionStage === step.id ? null : step.id); }}
+                  onContextMenu={(event) => {
+                    if (!actionable) return;
+                    event.preventDefault();
+                    stageAction.reset();
+                    setActionStage(step.id);
+                  }}
                   className={cn(
                     "flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium",
                     state === "passed" && "border-emerald-500/40 bg-emerald-500/10 text-emerald-300",
@@ -141,7 +165,7 @@ export function ReviewWorkspace({ task }: { task: TaskDetailItem }) {
                   )}
                   {state === "failed" && <XCircle className="h-3.5 w-3.5" />}
                   <span>{step.label}</span>
-                </div>
+                </button>
                 {i < PIPELINE_STEPS.length - 1 && (
                   <ArrowRight className="h-3 w-3 text-muted-foreground" />
                 )}
@@ -149,7 +173,24 @@ export function ReviewWorkspace({ task }: { task: TaskDetailItem }) {
             );
           })}
         </div>
+        {actionStage && (
+          <div className="flex flex-wrap items-center gap-2 border-t pt-2 text-xs" onKeyDown={(event) => {
+            if (event.key === "Escape") setActionStage(null);
+          }}>
+            <strong>{PIPELINE_STEPS.find((step) => step.id === actionStage)?.label}</strong>
+            <button type="button" className="rounded border px-2 py-1" disabled={stageAction.isPending}
+              onClick={() => stageAction.mutate({ stage: actionStage, action: "move" })}>Move here</button>
+            {actionStage !== "ingest" && actionStage !== "human_review" && (
+              <button type="button" className="rounded border px-2 py-1" disabled={stageAction.isPending}
+                onClick={() => stageAction.mutate({ stage: actionStage, action: "restart" })}>Restart here</button>
+            )}
+            <button type="button" className="px-2 py-1" onClick={() => setActionStage(null)}>Cancel</button>
+            {stageAction.error && <span role="alert">{stageAction.error.message}</span>}
+          </div>
+        )}
       </div>
+
+      <TaskActivity task={task} />
 
       {/* 2. Changed Files & Code Diff Viewer */}
       <div className="rounded-lg border bg-background/60 p-3.5 space-y-3">

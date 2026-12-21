@@ -1,3 +1,5 @@
+import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import { existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -168,4 +170,17 @@ export async function checkAndMergeBranch(
     return { merged: false, detail: `Merge conflict on ${branchName}: ${merge.stderr}` };
   }
   return { merged: true, detail: merge.stdout || `Merged ${branchName} into ${defaultBranch}` };
+}
+
+export async function projectAgentStatusRoot(localPath: string): Promise<string> {
+  const result = await execGit(["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], localPath);
+  if (!result.ok) throw new Error("Could not locate the project's Git exclude file.");
+  const ignore = "/.factory-status/";
+  await mkdir(dirname(result.stdout), { recursive: true });
+  const existing = await readFile(result.stdout, "utf8").catch((error) => {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  });
+  if (!existing.split(/\r?\n/).includes(ignore)) await appendFile(result.stdout, `\n${ignore}\n`);
+  return join(localPath, ".factory-status");
 }

@@ -2,11 +2,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { Check, ExternalLink, RotateCcw, ShieldCheck } from "lucide-react";
 import { useState } from "react";
+import { MarkdownEditor, MarkdownView } from "@/components/Markdown";
 import { ReviewWorkspace } from "@/components/ReviewWorkspace";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Textarea } from "@/components/ui/input";
 import { api, type TaskItem } from "@/lib/api";
 
 export const Route = createFileRoute("/reviews")({
@@ -93,17 +93,19 @@ function HumanReviewCard({ summaryTask }: { summaryTask: TaskItem }) {
       </CardHeader>
       <CardContent className="space-y-4">
         {summaryTask.lastReviewSummary && (
-          <div className="rounded-md bg-muted/40 p-3 text-xs whitespace-pre-wrap">
-            {summaryTask.lastReviewSummary}
+          <div className="rounded-md bg-muted/40 p-3">
+            <MarkdownView content={summaryTask.lastReviewSummary} className="text-xs" />
           </div>
         )}
 
         {detail && <ReviewWorkspace task={detail} />}
 
-        <Textarea
+        <MarkdownEditor
+          label="Review Feedback (Markdown)"
           placeholder="Review feedback or merge notes..."
           value={comment}
-          onChange={(e) => setComment(e.target.value)}
+          onChange={setComment}
+          minHeight="min-h-[90px]"
         />
         <div className="flex flex-wrap gap-2">
           <Button size="sm" onClick={() => reviewMutation.mutate("approve")}>

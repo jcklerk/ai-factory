@@ -237,8 +237,21 @@ export const api = {
       priority?: "low" | "medium" | "high" | "urgent";
     },
   ) => req<TaskItem>(`/tasks/project/${projectId}`, { method: "POST", body: JSON.stringify(data) }),
+  updateTask: (
+    id: string,
+    data: {
+      title?: string;
+      description?: string;
+      acceptanceCriteria?: string;
+      specialty?: string;
+      priority?: "low" | "medium" | "high" | "urgent";
+    },
+  ) => req<TaskItem>(`/tasks/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
   runTask: (id: string) =>
     req<{ ok: boolean; message: string }>(`/tasks/${id}/run`, { method: "POST" }),
+  changeTaskStage: (id: string, stage: string, action: "move" | "restart") =>
+    req<{ ok: boolean }>(`/tasks/${id}/stage`, { method: "POST", body: JSON.stringify({ stage, action }) }),
+  retryTask: (id: string) => req<{ ok: boolean }>(`/tasks/${id}/retry`, { method: "POST" }),
   humanReviewTask: (
     id: string,
     data: {

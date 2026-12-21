@@ -25,6 +25,7 @@ import {
   commitWorktreeChanges,
   ensureWorktree,
   getWorktreeDiff,
+  projectAgentStatusRoot,
 } from "./git";
 import {
   ensureGitHubPullRequest,
@@ -32,7 +33,7 @@ import {
   postCommentToGitHub,
   syncTaskStatusToGitHub,
 } from "./github";
-import { executeAgent, type ProviderRuntimeConfig } from "./hermes-runner";
+import { executeAgent, recoverHermes, removeHermes, type ProviderRuntimeConfig } from "./hermes-runner";
 import { hindsight } from "./hindsight";
 
 export interface IngestChatMessage {
@@ -227,6 +228,8 @@ Available Builder Specialties: ${flow.builderSpecialties.join(", ")}${memoryBloc
 Conversation so far:
 ${transcript}
 
+Assign specialty based on the actual deliverables, files and acceptance criteria, not words such as login, client, or CORS. Server APIs, authentication handlers, databases, migrations, Cloudflare Workers and D1 are backend. Frontend requires an actual web UI or browser-side implementation. Use fullstack only when both are required; split separable work by specialty. For ambiguous scope ask a question instead of inventing a UI. For example, Hono + Better Auth + Drizzle + D1 endpoints and middleware without UI are backend.
+
 Respond directly to the human. Ask focused clarifying questions if needed, or propose concrete tasks in a \`\`\`tasks JSON block.`;
 
   const res = await executeAgent({
@@ -328,6 +331,7 @@ async function runSingleStage(
   project: typeof projects.$inferSelect,
   flow: ProjectFlowConfig,
   role: AgentRole,
+  recovery?: typeof taskRuns.$inferSelect,
 ) {
   const stage = flow.stages.find((s) => s.role === role);
   const template = await resolveStageTemplate(
@@ -353,9 +357,9 @@ async function runSingleStage(
       .where(eq(tasks.id, task.id));
   }
 
-  const runId = crypto.randomUUID();
+  const runId = recovery?.id ?? crypto.randomUUID();
   const startedAt = new Date().toISOString();
-  await db.insert(taskRuns).values({
+  if (!recovery) await db.insert(taskRuns).values({
     id: runId,
     taskId: task.id,
     projectId: project.id,
@@ -416,17 +420,30 @@ async function runSingleStage(
       promptParts.push(`\n## Current Git Diff (${branchName} vs ${project.defaultBranch})\n\`\`\`diff\n${diff}\n\`\`\``);
     }
 
-    const execRes = await executeAgent({
-      prompt: promptParts.join("\n"),
+    const statusRoot = await projectAgentStatusRoot(project.localPath);
+    let execRes;
+    let pendingRecovery = recovery;
+    let previousContainer: string | undefined;
+    let observedDescription = task.description;
+    let observedCriteria = task.acceptanceCriteria;
+    let revisionPrompt = promptParts.join("\n");
+    do {
+    const request = {
+      prompt: revisionPrompt,
       systemPrompt: stage?.systemPromptOverride || template.systemPrompt,
       provider,
       model,
       reasoning: stage?.reasoning ?? template.reasoning,
       worktreePath,
+      statusRoot,
       tools: JSON.parse(template.toolsJson || "[]"),
       skills: JSON.parse(template.skillsJson || "[]"),
       useHermesContainer: true,
-      onLog: (chunk) => {
+      onContainer: async (name: string) => {
+        await db.update(taskRuns).set({ containerId: name }).where(eq(taskRuns.id, runId));
+        if (previousContainer) await removeHermes(previousContainer).catch(() => {});
+      },
+      onLog: (chunk: string) => {
         eventBus.emit({
           type: "run:log",
           projectId: project.id,
@@ -435,7 +452,28 @@ async function runSingleStage(
           payload: { chunk },
         });
       },
-    });
+      onActivity: (activity: Record<string, unknown>) => {
+        eventBus.emit({ type: "run:log", projectId: project.id, taskId: task.id, runId, payload: activity });
+      },
+    };
+    if (pendingRecovery) {
+      if (!pendingRecovery.containerId) throw new Error("The interrupted run has no recoverable container. Retry the stage.");
+      request.onLog("Reconnecting to the Hermes container.\n");
+      execRes = await recoverHermes(pendingRecovery.containerId, request);
+    } else {
+      execRes = await executeAgent(request);
+    }
+    const replayRequirements = pendingRecovery && task.updatedAt > pendingRecovery.startedAt;
+    pendingRecovery = undefined;
+
+    const [latest] = await db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
+    if (!latest || (!replayRequirements && latest.description === observedDescription && latest.acceptanceCriteria === observedCriteria)) break;
+    previousContainer = execRes.containerId;
+    observedDescription = latest.description;
+    observedCriteria = latest.acceptanceCriteria;
+    eventBus.emit({ type: "run:log", projectId: project.id, taskId: task.id, runId, payload: { chunk: "Task requirements changed during this run. Starting a follow-up agent pass with the updated description.\n" } });
+    revisionPrompt = `${promptParts.join("\n")}\n\n## Updated task requirements (replace earlier description and criteria)\nDescription:\n${observedDescription}\n\nAcceptance criteria:\n${observedCriteria}\n\nThe previous agent pass has ended. Inspect the current workspace and incorporate these updated requirements. Previous report:\n${execRes.output}`;
+    } while (true);
 
     if (role === "builder") {
       const commitRes = await commitWorktreeChanges(
@@ -495,6 +533,7 @@ async function runSingleStage(
       payload: { role, verdict, status: "completed" },
     });
 
+    if (execRes.containerId) await removeHermes(execRes.containerId).catch(() => {});
     return { verdict, output: execRes.output, branchName, worktreePath };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -526,7 +565,47 @@ async function runSingleStage(
   }
 }
 
-export async function runTaskPipeline(taskId: string) {
+const activePipelines = new Set<string>();
+
+export function isPipelineActive(taskId: string) { return activePipelines.has(taskId); }
+
+export async function runTaskPipeline(taskId: string, recovery?: typeof taskRuns.$inferSelect, override?: { status: TaskStatus; start: boolean }) {
+  if (activePipelines.has(taskId)) throw new Error("A pipeline is already running for this task.");
+  activePipelines.add(taskId);
+  try {
+    if (override) {
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+      if (!task || task.status === "done") return;
+      await setTaskStatus(taskId, task.projectId, override.status, {
+        lastReviewSummary: `Operator ${override.start ? "restarted at" : "moved task to"} ${override.status}.`,
+      });
+      if (!override.start) return;
+    }
+    return await executeTaskPipeline(taskId, recovery);
+  } catch (error) {
+    if (recovery) {
+      const message = error instanceof Error ? error.message : String(error);
+      await db.update(taskRuns).set({ status: "failed", summary: message, finishedAt: new Date().toISOString() })
+        .where(and(eq(taskRuns.id, recovery.id), eq(taskRuns.status, "running")));
+    }
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    if (task) await setTaskStatus(taskId, task.projectId, "blocked", {
+      lastReviewSummary: `Agent run failed: ${error instanceof Error ? error.message : String(error)}`,
+    });
+    throw error;
+  } finally {
+    activePipelines.delete(taskId);
+  }
+}
+
+export async function recoverTaskPipelines() {
+  const runs = await db.select().from(taskRuns).where(eq(taskRuns.status, "running")).orderBy(desc(taskRuns.startedAt));
+  for (const run of runs) {
+    if (!isPipelineActive(run.taskId)) void runTaskPipeline(run.taskId, run).catch(console.error);
+  }
+}
+
+async function executeTaskPipeline(taskId: string, recovery?: typeof taskRuns.$inferSelect) {
   const [taskRow] = await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
   if (!taskRow) throw new Error("Task not found");
 
@@ -545,22 +624,37 @@ export async function runTaskPipeline(taskId: string) {
   const getLatestTask = async () =>
     (await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1))[0];
 
+  if (recovery) {
+    const expectedStatus: Record<string, string> = {
+      builder: "building", validation: "validating_code", qa: "qa_review",
+      security: "security_review", integration: "integrating",
+    };
+    if (expectedStatus[recovery.stageRole] !== taskRow.status) {
+      throw new Error("The interrupted run no longer matches the task stage. Check the existing container before retrying.");
+    }
+  }
+
   let current = taskRow;
+  const runStage = (role: AgentRole) => {
+    const savedRun = recovery?.stageRole === role ? recovery : undefined;
+    if (savedRun) recovery = undefined;
+    return runSingleStage(current, project, flow, role, savedRun);
+  };
 
   // Loop: Builder -> Validation -> QA -> Security
   while (true) {
-    if (current.status === "queued" || current.status === "changes_requested" || current.status === "draft") {
-      await setTaskStatus(taskId, project.id, "building");
+    if (current.status === "building" || current.status === "queued" || current.status === "changes_requested" || current.status === "draft") {
+      if (current.status !== "building") await setTaskStatus(taskId, project.id, "building");
       current = await getLatestTask();
-      await runSingleStage(current, project, flow, "builder");
+      await runStage("builder");
       await setTaskStatus(taskId, project.id, "validating_code");
       current = await getLatestTask();
     }
 
     // Gate 1: Validation Agent
     if (current.status === "validating_code") {
-      if (isEnabled("validation")) {
-        const res = await runSingleStage(current, project, flow, "validation");
+      if (recovery?.stageRole === "validation" || isEnabled("validation")) {
+        const res = await runStage("validation");
         const handled = await handleGateVerdict(current, project, flow, "validation", res.verdict, res.output);
         if (handled === "loop_builder") {
           current = await getLatestTask();
@@ -574,8 +668,8 @@ export async function runTaskPipeline(taskId: string) {
 
     // Gate 2: QA Agent
     if (current.status === "qa_review") {
-      if (isEnabled("qa")) {
-        const res = await runSingleStage(current, project, flow, "qa");
+      if (recovery?.stageRole === "qa" || isEnabled("qa")) {
+        const res = await runStage("qa");
         const handled = await handleGateVerdict(current, project, flow, "qa", res.verdict, res.output);
         if (handled === "loop_builder") {
           current = await getLatestTask();
@@ -589,8 +683,8 @@ export async function runTaskPipeline(taskId: string) {
 
     // Gate 3: Security Agent
     if (current.status === "security_review") {
-      if (isEnabled("security")) {
-        const res = await runSingleStage(current, project, flow, "security");
+      if (recovery?.stageRole === "security" || isEnabled("security")) {
+        const res = await runStage("security");
         const handled = await handleGateVerdict(current, project, flow, "security", res.verdict, res.output);
         if (handled === "loop_builder") {
           current = await getLatestTask();
@@ -621,7 +715,7 @@ export async function runTaskPipeline(taskId: string) {
 
     // Gate 4: Integration Agent (runs after Human Approval)
     if (current.status === "integrating") {
-      const res = await runSingleStage(current, project, flow, "integration");
+      const res = await runStage("integration");
       if (res.verdict === "approve") {
         // Merge on GitHub PR first when GitHub Sync + PR are active, then merge locally
         const ghMerge = await mergeGitHubPullRequest(project.id, taskId);
@@ -730,6 +824,8 @@ export async function applyHumanReviewDecision(
 ) {
   const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
   if (!task) throw new Error("Task not found");
+
+  if (isPipelineActive(taskId)) throw new Error("A pipeline is already running for this task.");
 
   if (comment.trim()) {
     await addComment(task.projectId, taskId, "human", "Human Reviewer", comment, {

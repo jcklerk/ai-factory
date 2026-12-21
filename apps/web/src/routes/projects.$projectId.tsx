@@ -3,13 +3,16 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { TASK_STATUS_LABELS, type ProjectFlowConfig, type ProposedTask, type TaskStatus } from "@ai-factory/shared";
 import {
   ArrowLeft,
+  ArrowRight,
   Brain,
   Check,
   GitBranch,
   MessageSquare,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
+  Save,
   Send,
   Settings2,
   ShieldAlert,
@@ -17,6 +20,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { MarkdownEditor, MarkdownView } from "@/components/Markdown";
 import { ReviewWorkspace } from "@/components/ReviewWorkspace";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -52,9 +56,26 @@ function ProjectWorkspacePage() {
     queryFn: () => api.getProject(projectId),
   });
 
+  const { data: projectTasks = [] } = useQuery({
+    queryKey: ["tasks", projectId],
+    queryFn: () => api.listProjectTasks(projectId),
+  });
+
   if (isLoading || !project) {
     return <div className="text-sm text-muted-foreground">Loading project...</div>;
   }
+
+  const pipelineCounts = [
+    { label: "Ingest", count: projectTasks.filter((t) => t.status === "draft").length, tab: "ingest" as TabKey, highlight: false },
+    { label: "Queued", count: projectTasks.filter((t) => t.status === "queued" || t.status === "changes_requested").length, tab: "board" as TabKey, highlight: false },
+    { label: "Builder", count: projectTasks.filter((t) => t.status === "building").length, tab: "board" as TabKey, highlight: true },
+    { label: "Validation", count: projectTasks.filter((t) => t.status === "validating_spec" || t.status === "validating_code").length, tab: "board" as TabKey, highlight: true },
+    { label: "QA", count: projectTasks.filter((t) => t.status === "qa_review").length, tab: "board" as TabKey, highlight: true },
+    { label: "Security", count: projectTasks.filter((t) => t.status === "security_review").length, tab: "board" as TabKey, highlight: true },
+    { label: "Human Review", count: projectTasks.filter((t) => t.status === "human_review").length, tab: "board" as TabKey, highlight: false, warning: true },
+    { label: "Integration", count: projectTasks.filter((t) => t.status === "integrating").length, tab: "board" as TabKey, highlight: true },
+    { label: "Done", count: projectTasks.filter((t) => t.status === "done").length, tab: "board" as TabKey, highlight: false, success: true },
+  ];
 
   const tabs: Array<{ id: TabKey; label: string; icon: typeof Sparkles }> = [
     { id: "board", label: "Task Board", icon: GitBranch },
@@ -95,6 +116,45 @@ function ProjectWorkspacePage() {
           })}
         </div>
       </div>
+
+      {/* Top-level Pipeline Flow Status strip */}
+      <Card>
+        <CardContent className="flex flex-wrap items-center justify-between gap-2 py-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {pipelineCounts.map((stage, i) => (
+              <div key={stage.label} className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setTab(stage.tab)}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer",
+                    stage.count > 0 && stage.warning
+                      ? "border-amber-500/60 bg-amber-500/15 text-amber-300"
+                      : stage.count > 0 && stage.success
+                        ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                        : stage.count > 0 && stage.highlight
+                          ? "border-primary/60 bg-primary/15 text-primary"
+                          : stage.count > 0
+                            ? "border-border bg-secondary text-foreground"
+                            : "border-border/60 bg-muted/20 text-muted-foreground",
+                  )}
+                >
+                  <span>{stage.label}</span>
+                  <span className="rounded bg-background/60 px-1.5 py-0.2 text-[10px] font-semibold">
+                    {stage.count}
+                  </span>
+                </button>
+                {i < pipelineCounts.length - 1 && (
+                  <ArrowRight className="h-3 w-3 text-muted-foreground" />
+                )}
+              </div>
+            ))}
+          </div>
+          {project.githubSyncEnabled && (
+            <Badge variant="success">GitHub Live Sync</Badge>
+          )}
+        </CardContent>
+      </Card>
 
       {tab === "board" && (
         <BoardTab
@@ -142,6 +202,44 @@ function BoardTab({
   const [specialty, setSpecialty] = useState(project.flowConfig.builderSpecialties[0] ?? "fullstack");
   const [reviewComment, setReviewComment] = useState("");
 
+  // Inline edit state for selected task
+  const [isEditingTask, setIsEditingTask] = useState(false);
+  const [editTitle, setEditTitle] = useState("");
+  const [editSpecialty, setEditSpecialty] = useState("fullstack");
+  const [editPriority, setEditPriority] = useState<"low" | "medium" | "high" | "urgent">("medium");
+  const [editDescription, setEditDescription] = useState("");
+  const [editCriteria, setEditCriteria] = useState("");
+
+  useEffect(() => {
+    setIsEditingTask(false);
+  }, [selectedTaskId]);
+
+  const startEditingSelected = () => {
+    if (!selectedTask) return;
+    setEditTitle(selectedTask.title);
+    setEditSpecialty(selectedTask.specialty);
+    setEditPriority(selectedTask.priority);
+    setEditDescription(selectedTask.description);
+    setEditCriteria(selectedTask.acceptanceCriteria);
+    setIsEditingTask(true);
+  };
+
+  const updateTask = useMutation({
+    mutationFn: () =>
+      api.updateTask(selectedTaskId!, {
+        title: editTitle.trim(),
+        specialty: editSpecialty,
+        priority: editPriority,
+        description: editDescription,
+        acceptanceCriteria: editCriteria,
+      }),
+    onSuccess: () => {
+      setIsEditingTask(false);
+      void qc.invalidateQueries({ queryKey: ["tasks", project.id] });
+      if (selectedTaskId) void qc.invalidateQueries({ queryKey: ["task", selectedTaskId] });
+    },
+  });
+
   const createTask = useMutation({
     mutationFn: () =>
       api.createTask(project.id, {
@@ -161,6 +259,14 @@ function BoardTab({
 
   const runTask = useMutation({
     mutationFn: (id: string) => api.runTask(id),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["tasks", project.id] });
+      if (selectedTaskId) void qc.invalidateQueries({ queryKey: ["task", selectedTaskId] });
+    },
+  });
+
+  const retryTask = useMutation({
+    mutationFn: (id: string) => api.retryTask(id),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["tasks", project.id] });
       if (selectedTaskId) void qc.invalidateQueries({ queryKey: ["task", selectedTaskId] });
@@ -213,15 +319,19 @@ function BoardTab({
                   ))}
                 </Select>
               </div>
-              <Textarea
-                placeholder="Implementation details..."
+              <MarkdownEditor
+                label="Description (Markdown)"
+                placeholder="## Goal\nDescribe implementation details, endpoints, components..."
                 value={description}
-                onChange={(e) => setDescription(e.target.value)}
+                onChange={setDescription}
+                minHeight="min-h-[120px]"
               />
-              <Textarea
-                placeholder="Acceptance criteria (used by Validation, QA, Security)..."
+              <MarkdownEditor
+                label="Acceptance Criteria (Markdown)"
+                placeholder="- [ ] User can sign in with email/password\n- [ ] Invalid credentials return 401"
                 value={criteria}
-                onChange={(e) => setCriteria(e.target.value)}
+                onChange={setCriteria}
+                minHeight="min-h-[90px]"
               />
               <div className="flex justify-end gap-2">
                 <Button variant="outline" size="sm" onClick={() => setShowNew(false)}>
@@ -309,6 +419,13 @@ function BoardTab({
                   </CardDescription>
                 </div>
                 <div className="flex gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => (isEditingTask ? setIsEditingTask(false) : startEditingSelected())}
+                  >
+                    <Pencil className="h-3.5 w-3.5" /> {isEditingTask ? "Cancel" : "Edit MD"}
+                  </Button>
                   <Button size="sm" onClick={() => runTask.mutate(selectedTask.id)}>
                     <Play className="h-3.5 w-3.5" /> Run Pipeline
                   </Button>
@@ -323,20 +440,92 @@ function BoardTab({
               </div>
             </CardHeader>
             <CardContent className="space-y-4">
-              {selectedTask.description && (
-                <div className="text-sm whitespace-pre-wrap">{selectedTask.description}</div>
-              )}
-              {selectedTask.acceptanceCriteria && (
-                <div className="rounded-md bg-muted/40 p-3 text-xs">
-                  <div className="mb-1 font-semibold uppercase text-muted-foreground">
-                    Acceptance Criteria
+              {isEditingTask ? (
+                <div className="space-y-3 rounded-lg border bg-muted/20 p-3.5">
+                  <Input
+                    value={editTitle}
+                    onChange={(e) => setEditTitle(e.target.value)}
+                    placeholder="Task title"
+                  />
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <Select
+                      value={editSpecialty}
+                      onChange={(e) => setEditSpecialty(e.target.value)}
+                    >
+                      {project.flowConfig.builderSpecialties.map((s) => (
+                        <option key={s} value={s}>
+                          Builder: {s}
+                        </option>
+                      ))}
+                    </Select>
+                    <Select
+                      value={editPriority}
+                      onChange={(e) =>
+                        setEditPriority(e.target.value as "low" | "medium" | "high" | "urgent")
+                      }
+                    >
+                      <option value="low">Priority: low</option>
+                      <option value="medium">Priority: medium</option>
+                      <option value="high">Priority: high</option>
+                      <option value="urgent">Priority: urgent</option>
+                    </Select>
                   </div>
-                  <div className="whitespace-pre-wrap">{selectedTask.acceptanceCriteria}</div>
+                  <MarkdownEditor
+                    label="Description (Markdown)"
+                    value={editDescription}
+                    onChange={setEditDescription}
+                    minHeight="min-h-[140px]"
+                  />
+                  <MarkdownEditor
+                    label="Acceptance Criteria (Markdown)"
+                    value={editCriteria}
+                    onChange={setEditCriteria}
+                    minHeight="min-h-[100px]"
+                  />
+                  <div className="flex justify-end gap-2">
+                    <Button size="sm" variant="outline" onClick={() => setIsEditingTask(false)}>
+                      Cancel
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={!editTitle.trim() || updateTask.isPending}
+                      onClick={() => updateTask.mutate()}
+                    >
+                      <Save className="h-3.5 w-3.5" /> Save Task
+                    </Button>
+                  </div>
                 </div>
+              ) : (
+                <>
+                  {selectedTask.description && (
+                    <div className="rounded-md border bg-background/40 p-3">
+                      <MarkdownView content={selectedTask.description} />
+                    </div>
+                  )}
+                  {selectedTask.acceptanceCriteria && (
+                    <div className="rounded-md bg-muted/40 p-3">
+                      <div className="mb-1.5 text-xs font-semibold uppercase text-muted-foreground">
+                        Acceptance Criteria
+                      </div>
+                      <MarkdownView content={selectedTask.acceptanceCriteria} className="text-xs" />
+                    </div>
+                  )}
+                </>
               )}
 
               {/* Visual Pipeline Flow Diagram + Changed Files + Code Diff */}
               <ReviewWorkspace task={selectedTask} />
+
+              {selectedTask.runs[0]?.status === "failed" && selectedTask.status !== "done" && (
+                <div className="space-y-2 rounded-lg border p-4">
+                  <p className="text-sm font-medium">The {selectedTask.runs[0].stageRole} agent failed</p>
+                  <p className="text-sm text-muted-foreground">{selectedTask.runs[0].summary}</p>
+                  <Button size="sm" disabled={retryTask.isPending} onClick={() => retryTask.mutate(selectedTask.id)}>
+                    {retryTask.isPending ? "Starting…" : "Retry failed agent"}
+                  </Button>
+                  {retryTask.error && <p role="alert" className="text-sm text-destructive">{retryTask.error.message}</p>}
+                </div>
+              )}
 
               {/* Human Review Checkpoint Box */}
               {selectedTask.status === "human_review" && (
@@ -344,10 +533,12 @@ function BoardTab({
                   <div className="flex items-center gap-2 text-sm font-semibold text-amber-400">
                     <ShieldAlert className="h-4 w-4" /> Human Review Checkpoint
                   </div>
-                  <Textarea
+                  <MarkdownEditor
+                    label="Review Notes (Markdown)"
                     placeholder="Add review notes (optional for approve, recommended for changes)..."
                     value={reviewComment}
-                    onChange={(e) => setReviewComment(e.target.value)}
+                    onChange={setReviewComment}
+                    minHeight="min-h-[90px]"
                   />
                   <div className="flex flex-wrap gap-2">
                     <Button
@@ -450,7 +641,7 @@ function BoardTab({
                         <span className="font-medium text-foreground">{c.authorName}</span>
                         <span>{new Date(c.createdAt).toLocaleTimeString()}</span>
                       </div>
-                      <div className="whitespace-pre-wrap">{c.body}</div>
+                      <MarkdownView content={c.body} className="text-xs" />
                     </div>
                   ))}
                 </div>
@@ -482,6 +673,7 @@ function IngestTab({
   const [activeId, setActiveId] = useState<string | null>(null);
   const [input, setInput] = useState("");
   const [newTitle, setNewTitle] = useState("");
+  const [specialtyOverrides, setSpecialtyOverrides] = useState<Record<string, string>>({});
 
   useEffect(() => {
     if (!activeId && sessions.length > 0) setActiveId(sessions[0].id);
@@ -581,7 +773,7 @@ function IngestTab({
                   <div className="mb-1 text-[11px] font-semibold uppercase text-muted-foreground">
                     {m.role === "human" ? "You" : "Ingest Agent"}
                   </div>
-                  <div className="whitespace-pre-wrap">{m.content}</div>
+                  <MarkdownView content={m.content} />
                   {m.proposedTasks && m.proposedTasks.length > 0 && (
                     <div className="mt-3 space-y-2 rounded-md border border-emerald-500/30 bg-emerald-500/5 p-3">
                       <div className="flex items-center justify-between">
@@ -590,7 +782,7 @@ function IngestTab({
                         </span>
                         <Button
                           size="sm"
-                          onClick={() => approveTasks.mutate(m.proposedTasks!)}
+                          onClick={() => approveTasks.mutate(m.proposedTasks!.map((task, index) => ({ ...task, specialty: specialtyOverrides[`${m.id}:${index}`] ?? task.specialty })))}
                         >
                           <Check className="h-3.5 w-3.5" /> Approve & Push to Board
                         </Button>
@@ -599,7 +791,9 @@ function IngestTab({
                         <div key={idx} className="rounded bg-background/70 p-2 text-xs">
                           <div className="flex items-center gap-2 font-medium">
                             <span>{pt.title}</span>
-                            <Badge variant="outline">{pt.specialty}</Badge>
+                            <label className="flex items-center gap-1">Specialty <select aria-label={`Specialty for ${pt.title}`} className="rounded border bg-background px-2 py-1" value={specialtyOverrides[`${m.id}:${idx}`] ?? pt.specialty} onChange={(e) => setSpecialtyOverrides((prev) => ({ ...prev, [`${m.id}:${idx}`]: e.target.value }))}>
+                              {Array.from(new Set([pt.specialty, "frontend", "backend", "fullstack", "ios", "android", ...project.flowConfig.builderSpecialties])).map((specialty) => <option key={specialty} value={specialty}>{specialty}</option>)}
+                            </select></label>
                             <Badge variant="secondary">{pt.priority}</Badge>
                           </div>
                           <p className="mt-1 text-muted-foreground">{pt.description}</p>
@@ -962,12 +1156,40 @@ function GitHubTab({ project }: { project: ProjectItem }) {
       <CardContent className="space-y-4">
         <div className="flex items-center justify-between rounded-lg border px-4 py-3">
           <div>
-            <div className="text-sm font-medium">Enable GitHub Sync</div>
+            <div className="flex items-center gap-2 text-sm font-medium">
+              <span>Enable Live GitHub Sync</span>
+              {project.githubSyncEnabled && (
+                <Badge variant="success">Live Polling (20s)</Badge>
+              )}
+            </div>
             <div className="text-xs text-muted-foreground">
-              Push local tasks and pull open GitHub issues with specialty labels.
+              Bi-directional live sync: push/pull issues, mirror agent comments &amp; PRs, and control the factory via GitHub labels or issue comments.
             </div>
           </div>
           <Switch checked={enabled} onCheckedChange={setEnabled} />
+        </div>
+        <div className="rounded-lg border bg-muted/20 p-3.5 text-xs space-y-2">
+          <div className="font-semibold text-foreground">Control Factory from GitHub Issues</div>
+          <div className="grid gap-2 md:grid-cols-2 text-muted-foreground">
+            <div>
+              <div className="font-medium text-foreground mb-1">Labels</div>
+              <ul className="space-y-0.5 font-mono text-[11px]">
+                <li><code>ai:builder</code> + <code>ai:frontend|backend|ios|android|fullstack</code> → run builder</li>
+                <li><code>ai:approve</code> or <code>ai:integration</code> → approve &amp; merge PR</li>
+                <li><code>ai:changes-requested</code> → send back to builder</li>
+                <li><code>ai:blocked</code> → mark task blocked</li>
+              </ul>
+            </div>
+            <div>
+              <div className="font-medium text-foreground mb-1">Issue Comment Commands</div>
+              <ul className="space-y-0.5 font-mono text-[11px]">
+                <li><code>/run</code> or <code>/build</code> → start pipeline</li>
+                <li><code>/approve</code> → approve Human Review → Integration</li>
+                <li><code>/changes &lt;feedback&gt;</code> → send back to builder</li>
+                <li><code>/ingest</code> or <code>/block</code> → return to ingest / block</li>
+              </ul>
+            </div>
+          </div>
         </div>
         <div className="grid gap-4 md:grid-cols-2">
           <div className="space-y-1">
